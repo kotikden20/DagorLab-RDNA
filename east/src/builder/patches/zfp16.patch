@@ -1,0 +1,117 @@
+--- a/prog/gameLibs/render/shaders/gtao.dshl
++++ b/prog/gameLibs/render/shaders/gtao.dshl
+@@ -421,6 +421,14 @@
+ 
+   hlsl(code) {
+ 
++
++    float3 labRow(half4 a, half4 b, half4 w)
++    {
++      half2 h0 = half2(a.x,b.x)*w.x + half2(a.y,b.y)*w.y;
++      half2 h1 = half2(a.z,b.z)*w.z + half2(a.w,b.w)*w.w;
++      half2 sw = w.xy+w.zw;
++      return float3((float2)(h0+h1), (float)(sw.x+sw.y));
++    }
+     SSAO_TYPE gtao_spatial(float2 texcoord)
+     {
+       // Get the depth of the "center" sample - this reference depth is used to weight the other samples
+@@ -437,6 +445,7 @@
+       UNROLL
+       for (int y = 0; y < 4; y++)
+       {
++        half4 labX=0,labY=0,labW=0;
+         UNROLL
+         for (int x = 0; x < 4; x++)
+         {
+@@ -446,11 +455,17 @@
+           float2 uv = texcoord + float2(x - 2, y - 2) * gtao_texel_size.xy;
+           float localDepth = decode_depth(tex2Dlod(half_res_close_depth, float4(uv, 0, 0)).r, zn_zfar.zw);
+           float localWeight = max(0.0, 1.0 - abs(localDepth - depth) / (depth * 0.1));
+-          weightsSpatial += localWeight;
+-          ao += tex2Dlod(raw_gtao_tex, float4(uv, 0, 0)).SSAO_ATTRS * localWeight;
++          SSAO_TYPE labSample=tex2Dlod(raw_gtao_tex, float4(uv,0,0)).SSAO_ATTRS;
++          labX[x]=(half)labSample.x; labY[x]=(half)labSample.y; labW[x]=(half)localWeight;
++          ##if ssao_has_blue
++            ao.z += (half)(labSample.z * localWeight);
++          ##endif
+         }
++        float3 labRowValue=labRow(labX,labY,labW);
++        ao.xy += (half2)labRowValue.xy;
++        weightsSpatial += labRowValue.z;
+       }
+-      ao /= weightsSpatial;
++      ao /= max(weightsSpatial,0.000001);
+ 
+       return ao;
+     }
+@@ -475,7 +490,14 @@
+     }
+   }
+ 
+-  compile("target_ps", "gtao_spatial_ps");
++  if (can_use_half_precision == yes)
++  {
++    compile("target_ps_half", "gtao_spatial_ps");
++  }
++  else
++  {
++    compile("target_ps", "gtao_spatial_ps");
++  }
+ }
+ 
+ shader gtao_spatial_cs
+@@ -585,6 +607,7 @@
+ 
+     void accumulate_ao_horizontal(bool useAoZ, uint baseCacheLoadLane, WaveCache cache, float invDepth, inout float weightsSpatial, inout SSAO_TYPE ao)
+     {
++      half4 labX=0,labY=0,labW=0;
+       UNROLL
+       for (int x = 0; x < FILTER_WIDTH; x++)
+       {
+@@ -592,15 +615,16 @@
+ 
+         float localDepth = WaveReadLaneAt(cache.depth, cacheLoadLane);
+         float localWeight = max(0.0, 1.0 - 10.0*abs(localDepth*invDepth - 1.0));
+-        weightsSpatial += localWeight;
+-
+-        half2 localAoXY = (half2) unpackHalf2FromUint(WaveReadLaneAt(cache.packedAoXY, cacheLoadLane));
+-        ao.xy += localAoXY*localWeight;
++        float2 v=(float2)unpackHalf2FromUint(WaveReadLaneAt(cache.packedAoXY, cacheLoadLane));
++        labX[x]=(half)v.x; labY[x]=(half)v.y; labW[x]=(half)localWeight;
+         ##if ssao_has_blue
+           if (useAoZ)
+-            ao.z  += WaveReadLaneAt(cache.aoZ, cacheLoadLane)*localWeight;
++            ao.z += (half)(WaveReadLaneAt(cache.aoZ, cacheLoadLane)*localWeight);
+         ##endif
+       }
++      float3 labRowValue=labRow(labX,labY,labW);
++      weightsSpatial+=labRowValue.z;
++      ao.xy+=(half2)labRowValue.xy;
+     }
+ 
+     #define SHOULD_USE_FALLBACK ((WaveGetLaneCount() & LG_MASK) != 0)
+@@ -663,7 +687,7 @@
+         else
+           accumulate_ao_horizontal(false, baseCacheLoadLane, cache, invDepth, weightsSpatial, ao);
+       }
+-      ao *= rcp(weightsSpatial);
++      ao *= rcp(max(weightsSpatial,0.000001));
+ 
+       if (all(outputPos < gtao_texel_size.zw))
+         texture2DAt(gtao_target, outputPos) = ao;
+@@ -671,7 +695,14 @@
+     }
+   }
+ 
+-  compile("target_cs", "gtao_spatial_cs");
++  if (can_use_half_precision == yes)
++  {
++    compile("target_cs_half", "gtao_spatial_cs");
++  }
++  else
++  {
++    compile("target_cs", "gtao_spatial_cs");
++  }
+ }
+ 
+ macro GTAO_TEMPORAL_CORE(code)
